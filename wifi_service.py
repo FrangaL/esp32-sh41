@@ -1,6 +1,5 @@
 import network
 import uasyncio as asyncio
-import socket
 import ntptime
 import time
 
@@ -8,22 +7,21 @@ try:
     from secrets import WIFI_SSID, WIFI_PASSWORD, STATIC_IP, NTP_SERVERS
 except ImportError:
     print("ERROR: Falta archivo secrets.py - ver secrets.py.example")
-    WIFI_SSID = "Red_Principal"
-    WIFI_PASSWORD = "clave1"
-    STATIC_IP = ("192.168.1.50", "255.255.255.0", "192.168.1.1", "8.8.8.8")
-    NTP_SERVERS = ["pool.ntp.org", "time.google.com"]
+    WIFI_SSID = None
+    WIFI_PASSWORD = None
+    STATIC_IP = None
+    NTP_SERVERS = []
 
 # ========= CONFIG WIFI - CONSTANTES =========
 RECONNECT_INTERVAL = 10
 CONNECT_TIMEOUT = 10
 CHECK_INTERVAL = 30
 NTP_SYNC_INTERVAL = 3600
+NTP_RETRY_INTERVAL = 60
+NTP_WAIT_WIFI = 5
 INTERNET_CHECK_TIMEOUT = 2
 DNS_SERVER = "8.8.8.8"
 DNS_PORT = 53
-
-# Pre-resolver dirección DNS para internet check
-_dns_addr = None
 
 # ========= INICIALIZACIÓN =========
 wlan = network.WLAN(network.STA_IF)
@@ -38,55 +36,54 @@ except:
 # ========= FUNCIONES HELPER =========
 
 async def internet_ok():
-    """Verifica si hay conexión a internet real"""
-    global _dns_addr
-    
+    """Verifica si hay conexión a internet real, sin bloquear el resto de tareas"""
     try:
-        # Caché de la dirección DNS
-        if _dns_addr is None:
-            _dns_addr = socket.getaddrinfo(DNS_SERVER, DNS_PORT)[0][-1]
-        
-        s = socket.socket()
-        s.settimeout(INTERNET_CHECK_TIMEOUT)
-        try:
-            s.connect(_dns_addr)
-            return True
-        finally:
-            s.close()
-    except:
-        # Invalidar caché si falló
-        _dns_addr = None
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(DNS_SERVER, DNS_PORT), INTERNET_CHECK_TIMEOUT)
+        # open_connection no detecta una conexión rechazada: hay que escribir
+        writer.write(b"\x00\x00")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except Exception:
         return False
 
 
 async def connect_to_network():
     """Conecta a la red WiFi con IP estática"""
-    if wlan.isconnected():
-        return True
+    if WIFI_SSID is None:
+        return False
 
-    print("🔄 Conectando a WiFi:", WIFI_SSID)
-    
-    # Disconnect antes de conectar para limpiar estado
+    # Nunca propagar excepciones: matarían a la tarea supervisora
     try:
-        wlan.disconnect()
-    except:
-        pass
-    
-    await asyncio.sleep_ms(500)
-    wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+        # La IP estática se fija antes de conectar (así no se pide DHCP)
+        wlan.ifconfig(STATIC_IP)
 
-    # Polling optimizado - check cada 500ms
-    timeout = CONNECT_TIMEOUT
-    while timeout > 0:
         if wlan.isconnected():
-            wlan.ifconfig(STATIC_IP)
-            print("✅ Conectado. IP:", wlan.ifconfig()[0])
             return True
-        
-        await asyncio.sleep_ms(500)
-        timeout -= 0.5
 
-    print("❌ No se pudo conectar al WiFi")
+        print("🔄 Conectando a WiFi:", WIFI_SSID)
+
+        # Disconnect antes de conectar para limpiar estado
+        try:
+            wlan.disconnect()
+        except Exception:
+            pass
+
+        await asyncio.sleep_ms(500)
+        wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+
+        # Polling optimizado - check cada 500ms
+        for _ in range(CONNECT_TIMEOUT * 2):
+            if wlan.isconnected():
+                print("✅ Conectado. IP:", wlan.ifconfig()[0])
+                return True
+            await asyncio.sleep_ms(500)
+
+        print("❌ No se pudo conectar al WiFi")
+    except Exception as e:
+        print("❌ Error WiFi:", e)
     return False
 
 
@@ -122,82 +119,57 @@ async def wifi_supervisor():
 
 
 async def internet_supervisor():
-    """Supervisa conectividad real a internet"""
-    consecutive_failures = 0
-    
+    """Informa de la conectividad a internet.
+
+    No reinicia el WiFi: si cae el router/ISP, la API debe seguir
+    accesible desde la red local.
+    """
+    was_ok = True
+
     while True:
         if wlan.isconnected():
             ok = await internet_ok()
-            
-            if not ok:
-                consecutive_failures += 1
-                print("🌐 Sin internet (fallo #{}). Verificando...".format(consecutive_failures))
-                
-                # Solo reiniciar tras 3 fallos consecutivos
-                if consecutive_failures >= 3:
-                    print("Reiniciando WiFi tras múltiples fallos...")
-                    try:
-                        wlan.disconnect()
-                    except:
-                        pass
-                    consecutive_failures = 0
-            else:
-                # Reset contador en éxito
-                if consecutive_failures > 0:
-                    print("✅ Conectividad a internet restaurada")
-                    consecutive_failures = 0
-        else:
-            consecutive_failures = 0
-        
+            if ok != was_ok:
+                print("✅ Conectividad a internet restaurada" if ok else "🌐 Sin internet")
+                was_ok = ok
+
         await asyncio.sleep(CHECK_INTERVAL)
 
 
 async def ntp_sync_loop():
     """Sincroniza hora con servidores NTP"""
-    ntp_failures = {}  # Track failures por servidor
     last_success_server = None
-    
+
     while True:
+        delay = NTP_WAIT_WIFI
+
         if wlan.isconnected():
-            synced = False
-            
+            delay = NTP_RETRY_INTERVAL
+
             # Intentar primero con el último servidor exitoso
             server_list = list(NTP_SERVERS)
-            if last_success_server and last_success_server in server_list:
+            if last_success_server in server_list:
                 server_list.remove(last_success_server)
                 server_list.insert(0, last_success_server)
-            
+
             for server in server_list:
-                # Skip servidores con 5+ fallos recientes
-                if ntp_failures.get(server, 0) >= 5:
-                    continue
-                
                 try:
                     ntptime.host = server
                     ntptime.settime()
-                    
-                    # Convertir timestamp a struct_time
                     lt = time.localtime()
                     print("🕒 Hora sincronizada desde {}: {:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
                         server, lt[0], lt[1], lt[2], lt[3], lt[4], lt[5]))
-                    
-                    synced = True
                     last_success_server = server
-                    ntp_failures[server] = 0  # Reset failures
+                    delay = NTP_SYNC_INTERVAL
                     break
-                    
                 except Exception as e:
-                    ntp_failures[server] = ntp_failures.get(server, 0) + 1
-                    print("⚠️ Error NTP {} (fallo #{}): {}".format(
-                        server, ntp_failures[server], e))
-                    continue
-            
-            if not synced:
+                    print("⚠️ Error NTP {}: {}".format(server, e))
+                    # ntptime bloquea: ceder el turno entre intentos
+                    await asyncio.sleep_ms(0)
+            else:
                 print("❌ No se pudo sincronizar con ningún servidor NTP")
-                # Reset failure counters después de un ciclo completo fallido
-                ntp_failures = {}
-        
-        await asyncio.sleep(NTP_SYNC_INTERVAL)
+
+        await asyncio.sleep(delay)
 
 
 async def start():
