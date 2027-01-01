@@ -1,17 +1,33 @@
 from machine import I2C
 import utime
 
+
+def _crc8(data):
+    """CRC-8 Sensirion: polinomio 0x31, valor inicial 0xFF"""
+    crc = 0xFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x80:
+                crc = ((crc << 1) ^ 0x31) & 0xFF
+            else:
+                crc = (crc << 1) & 0xFF
+    return crc
+
+
 class SHT41:
-    
+
     # Constantes pre-compiladas
     DEFAULT_ADDR = 0x44
     CMD_MEASURE_HIGH_PREC = b'\xfd'
-    
-    # Pre-calcular constantes de conversión
+    CMD_SOFT_RESET = b'\x94'
+
+    # Pre-calcular constantes de conversión (datasheet SHT4x)
     TEMP_SCALE = 175.0 / 65535.0
     TEMP_OFFSET = -45.0
-    HUM_SCALE = 100.0 / 65535.0
-    
+    HUM_SCALE = 125.0 / 65535.0
+    HUM_OFFSET = -6.0
+
     # Usar __slots__ para reducir memoria
     __slots__ = ['i2c', 'addr', '_buffer']
 
@@ -20,14 +36,20 @@ class SHT41:
         self.addr = addr
         # Buffer reutilizable para reducir allocaciones
         self._buffer = bytearray(6)
+        # Reset por software: además falla (OSError) si el sensor no responde
+        self.i2c.writeto(self.addr, self.CMD_SOFT_RESET)
+        utime.sleep_ms(2)
 
     def _read_raw(self):
-        """Lee datos raw del sensor"""
+        """Lee datos raw del sensor y verifica los CRC"""
         self.i2c.writeto(self.addr, self.CMD_MEASURE_HIGH_PREC)
         utime.sleep_ms(10)
         # Leer directamente al buffer
         self.i2c.readfrom_into(self.addr, self._buffer)
-        return self._buffer
+        data = self._buffer
+        if _crc8(data[0:2]) != data[2] or _crc8(data[3:5]) != data[5]:
+            raise ValueError("CRC incorrecto")
+        return data
 
     def read(self):
         """Lee temperatura y humedad"""
@@ -39,10 +61,13 @@ class SHT41:
 
         # Usar constantes pre-calculadas
         temperature = self.TEMP_OFFSET + (temp_raw * self.TEMP_SCALE)
-        humidity = hum_raw * self.HUM_SCALE
+        humidity = self.HUM_OFFSET + (hum_raw * self.HUM_SCALE)
+
+        # La fórmula puede salirse ligeramente de 0-100 %
+        humidity = min(100.0, max(0.0, humidity))
 
         return temperature, humidity
-    
+
     def read_raw_values(self):
         """Lee valores raw sin conversión para debugging"""
         data = self._read_raw()
