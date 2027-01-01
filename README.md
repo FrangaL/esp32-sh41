@@ -330,6 +330,8 @@ tar -czf backup_rrd_$(date +%Y%m%d).tar.gz \
 | /api/logs | GET | Últimas líneas del log |
 | /log.txt | GET | Archivo completo de log |
 
+`/api/sensor` responde `503` si no hay una lectura de los últimos 30 segundos. `timestamp` y `last_sensor_ok` usan época Unix (UTC). `/api/health` incluye `sensor_ok`.
+
 ### 7.2 Ejemplos de Uso
 
 **Obtener Lectura:**

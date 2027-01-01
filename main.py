@@ -27,13 +27,21 @@ HTTP_BACKLOG = 5
 SENSOR_READ_INTERVAL = 5
 HEALTH_CHECK_INTERVAL = 5
 GC_INTERVAL = 30
+SENSOR_MAX_AGE = 30      # s; pasado este tiempo la lectura se considera caducada
+LOG_EVERY = 60           # registrar 1 de cada N lecturas (60 x 5 s = 5 min)
+HTTP_TIMEOUT = 5         # s para recibir la petición completa
+HTTP_MAX_HEADERS = 40
+
+# MicroPython en ESP32 cuenta desde 2000-01-01; la API publica época Unix
+EPOCH_OFFSET = 946684800 if time.gmtime(0)[0] == 2000 else 0
 
 # Pre-compilar strings repetidos
 STATUS_OK = "200 OK"
 STATUS_404 = "404 Not Found"
 STATUS_401 = "401 Unauthorized"
 CONTENT_JSON = "application/json"
-CONTENT_TEXT = "text/plain"
+CONTENT_TEXT = "text/plain; charset=utf-8"
+STATUS_503 = "503 Service Unavailable"
 
 # ========= LOGGER =========
 logs = deque((), LOG_LINES)
@@ -159,72 +167,82 @@ def check_auth(auth_header):
 
 class SensorManager:
     """Gestiona la lectura del sensor SHT41"""
-    
-    __slots__ = ['i2c', 'sensor', 'last_read', 'last_ok_time', 'error_count', '_reinit_needed']
-    
+
+    __slots__ = ['i2c', 'sensor', 'last_read', 'last_ok_time', 'last_ok_ticks',
+                 'error_count', '_reads', '_reinit_needed']
+
     def __init__(self):
         self.i2c = None
         self.sensor = None
         self.last_read = None
         self.last_ok_time = 0
+        self.last_ok_ticks = 0
         self.error_count = 0
+        self._reads = 0
         self._reinit_needed = False
-        self.init_sensor()
 
     def init_sensor(self):
         """Inicializa el bus I2C y el sensor"""
         try:
-            if self.i2c:
-                try:
-                    self.i2c.deinit()
-                except:
-                    pass
-            
             self.i2c = I2C(0, scl=Pin(I2C_SCL), sda=Pin(I2C_SDA), freq=I2C_FREQ)
             self.sensor = SHT41(self.i2c)
-            self.error_count = 0
             self._reinit_needed = False
-            log("Sensor SHT41 inicializado")
             return True
         except Exception as e:
-            log("Error iniciando sensor: {}".format(e))
             self.sensor = None
+            self._fail("Error iniciando sensor: {}".format(e))
             return False
+
+    def _fail(self, msg):
+        """Cuenta un fallo sin machacar la flash con el mismo mensaje"""
+        self.error_count += 1
+        if self.error_count <= 3 or self.error_count % LOG_EVERY == 0:
+            log("{} (fallo #{})".format(msg, self.error_count))
+
+    def current(self):
+        """Última lectura, o None si no hay o está caducada"""
+        if self.last_read is None:
+            return None
+        if time.ticks_diff(time.ticks_ms(), self.last_ok_ticks) > SENSOR_MAX_AGE * 1000:
+            self.last_read = None
+        return self.last_read
 
     async def read_loop(self):
         """Loop principal de lectura del sensor"""
         while True:
-            try:
-                # Reinicializar si es necesario
-                if self._reinit_needed or self.sensor is None:
-                    if not self.init_sensor():
-                        await asyncio.sleep(5)
-                        continue
+            # Reinicializar si es necesario
+            if self._reinit_needed or self.sensor is None:
+                if not self.init_sensor():
+                    await asyncio.sleep(SENSOR_READ_INTERVAL)
+                    continue
 
+            try:
                 # Leer sensor
                 t, h = self.sensor.read()
 
                 # Actualizar última lectura
+                now = time.time() + EPOCH_OFFSET
                 self.last_read = {
                     "temperature": round(t, 2),
                     "humidity": round(h, 2),
-                    "timestamp": time.time()
+                    "timestamp": int(now)
                 }
-                self.last_ok_time = time.time()
+                self.last_ok_time = int(now)
+                self.last_ok_ticks = time.ticks_ms()
+
+                if self.error_count or self._reads % LOG_EVERY == 0:
+                    log("Lectura OK: T={:.2f}°C H={:.2f}%".format(t, h))
+                self._reads += 1
                 self.error_count = 0
 
-                log("Lectura OK: T={:.2f}°C H={:.2f}%".format(t, h))
-
             except Exception as e:
-                self.error_count += 1
-                log("Fallo lectura SHT41 (error #{}): {}".format(self.error_count, e))
-                
-                # Marcar para reinicialización tras múltiples fallos
-                if self.error_count >= 3:
-                    log("Marcando sensor para reinicialización...")
+                self._fail("Fallo lectura SHT41: {}".format(e))
+
+                # Reinicializar tras varios fallos consecutivos
+                if self.error_count % 3 == 0:
                     self._reinit_needed = True
 
-            feed_watchdog()
+            self.current()  # descarta la lectura si ha caducado
             await asyncio.sleep(SENSOR_READ_INTERVAL)
 
 sensor_manager = SensorManager()
@@ -247,142 +265,139 @@ HTTP_404_RESPONSE = (
     b"{\"error\": \"not found\"}"
 )
 
+def write_headers(writer, status, content_type):
+    writer.write("HTTP/1.1 {}\r\n".format(status).encode())
+    writer.write("Content-Type: {}\r\n".format(content_type).encode())
+    writer.write(b"Connection: close\r\n\r\n")
+
 async def send_response(writer, status, content_type, body):
     """Envía una respuesta HTTP completa"""
-    try:
-        # Construir headers
-        writer.write("HTTP/1.1 {}\r\n".format(status).encode())
-        writer.write("Content-Type: {}\r\n".format(content_type).encode())
-        writer.write(b"Connection: close\r\n\r\n")
-        
-        # Enviar body (puede ser str o bytes)
-        if isinstance(body, str):
-            writer.write(body.encode())
-        else:
-            writer.write(body)
-        
-        await writer.drain()
-    finally:
-        await writer.aclose()
+    write_headers(writer, status, content_type)
+    writer.write(body.encode() if isinstance(body, str) else body)
+    await writer.drain()
 
-async def send_unauthorized(writer):
-    """Envía respuesta 401"""
+async def send_log_file(writer):
+    """Envía el log por bloques: entero no cabe con garantías en la RAM"""
+    write_headers(writer, STATUS_OK, CONTENT_TEXT)
     try:
-        writer.write(HTTP_401_RESPONSE)
+        f = open(LOG_FILE, "rb")
+    except OSError:
+        writer.write(b"No log file available")
         await writer.drain()
-    finally:
-        await writer.aclose()
+        return
+    with f:
+        while True:
+            chunk = f.read(512)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+
+async def read_request(reader):
+    """Devuelve (path, cabecera Authorization) o None si la petición no vale"""
+    parts = (await reader.readline()).decode().split()
+    if len(parts) < 2:
+        return None
+
+    auth_header = None
+    for _ in range(HTTP_MAX_HEADERS):
+        line = await reader.readline()
+        # b"" = el cliente cerró la conexión
+        if not line or line == b"\r\n":
+            # La query string (?x=1) no forma parte de la ruta
+            return parts[1].split("?")[0], auth_header
+        if line[:14].lower() == b"authorization:":
+            auth_header = line[14:].decode().strip()
+    return None
+
+async def route(writer, path):
+    if path == "/api/sensor":
+        reading = sensor_manager.current()
+        if reading is None:
+            await send_response(writer, STATUS_503, CONTENT_JSON,
+                                json.dumps({"error": "no sensor data"}))
+        else:
+            await send_response(writer, STATUS_OK, CONTENT_JSON, json.dumps(reading))
+
+    elif path == "/api/health":
+        is_connected = wlan.isconnected()
+        await send_response(writer, STATUS_OK, CONTENT_JSON, json.dumps({
+            "status": "ok",
+            "sensor_ok": sensor_manager.current() is not None,
+            "wifi_connected": is_connected,
+            "ip": wlan.ifconfig()[0] if is_connected else None,
+            "uptime_sec": uptime_ms() // 1000,
+            "last_sensor_ok": sensor_manager.last_ok_time,
+            "sensor_error_count": sensor_manager.error_count
+        }))
+
+    elif path == "/api/logs":
+        await send_response(writer, STATUS_OK, CONTENT_JSON,
+                            json.dumps({"logs": list(logs)}))
+
+    elif path == "/api/mem":
+        # gc.collect() retorna None en MicroPython: se mide antes y después
+        mem_before = gc.mem_free()
+        gc.collect()
+        free = gc.mem_free()
+        alloc = gc.mem_alloc()
+        await send_response(writer, STATUS_OK, CONTENT_JSON, json.dumps({
+            "heap_free": free,
+            "heap_alloc": alloc,
+            "gc_freed_bytes": free - mem_before,
+            "heap_total": free + alloc
+        }))
+
+    elif path == "/log.txt":
+        await send_log_file(writer)
+
+    else:
+        writer.write(HTTP_404_RESPONSE)
+        await writer.drain()
 
 async def http_handler(reader, writer):
     """Maneja peticiones HTTP"""
-    auth_header = None
-    
     try:
-        # Leer request line
-        line = await reader.readline()
-        if not line:
-            await writer.aclose()
+        # Sin límite de tiempo, un cliente mudo retiene el socket para siempre
+        request = await asyncio.wait_for(read_request(reader), HTTP_TIMEOUT)
+        if request is None:
             return
 
-        # Parsear método y path
-        parts = line.decode().strip().split(None, 2)
-        if len(parts) < 2:
-            await writer.aclose()
-            return
-            
-        method, path = parts[0], parts[1]
-
-        # Leer headers - solo buscar Authorization
-        # FIX: añadido "not header_line" para salir si el cliente cierra la
-        # conexión antes de enviar \r\n (evita loop infinito sobre b"")
-        while True:
-            header_line = await reader.readline()
-            if not header_line or header_line == b"\r\n":
-                break
-            
-            # Buscar Authorization header
-            if header_line[:14].lower() == b"authorization:":
-                auth_header = header_line[14:].decode().strip()
-
-        # Verificar autenticación
+        path, auth_header = request
         if not check_auth(auth_header):
-            await send_unauthorized(writer)
+            writer.write(HTTP_401_RESPONSE)
+            await writer.drain()
             return
 
-        # Routing
-        if path == "/api/sensor":
-            response = json.dumps(sensor_manager.last_read or {})
-            await send_response(writer, STATUS_OK, CONTENT_JSON, response)
+        await route(writer, path)
 
-        elif path == "/api/health":
-            is_connected = wlan.isconnected()
-            response = json.dumps({
-                "status": "ok",
-                "wifi_connected": is_connected,
-                "ip": wlan.ifconfig()[0] if is_connected else None,
-                "uptime_sec": time.ticks_ms() // 1000,
-                "last_sensor_ok": sensor_manager.last_ok_time,
-                "sensor_error_count": sensor_manager.error_count
-            })
-            await send_response(writer, STATUS_OK, CONTENT_JSON, response)
-
-        elif path == "/api/logs":
-            response = json.dumps({"logs": list(logs)})
-            await send_response(writer, STATUS_OK, CONTENT_JSON, response)
-
-        elif path == "/api/mem":
-            # FIX: gc.collect() retorna None en MicroPython, no bytes liberados.
-            # Medimos mem_free() antes y después para calcular bytes reales liberados.
-            mem_before = gc.mem_free()
-            gc.collect()
-            free = gc.mem_free()
-            alloc = gc.mem_alloc()
-            response = json.dumps({
-                "heap_free": free,
-                "heap_alloc": alloc,
-                "gc_freed_bytes": free - mem_before,
-                "heap_total": free + alloc
-            })
-            await send_response(writer, STATUS_OK, CONTENT_JSON, response)
-
-        elif path == "/log.txt":
-            try:
-                with open(LOG_FILE, "r") as f:
-                    content = f.read()
-            except:
-                content = "No log file available"
-
-            await send_response(writer, STATUS_OK, CONTENT_TEXT, content)
-
-        else:
-            writer.write(HTTP_404_RESPONSE)
-            await writer.drain()
-            await writer.aclose()
-
-        feed_watchdog()
-
+    except asyncio.TimeoutError:
+        pass
     except Exception as e:
         log("Error HTTP: {}".format(e))
+    finally:
         try:
-            await writer.aclose()
-        except:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
             pass
 
 async def start_http_server():
     """Inicia el servidor HTTP"""
-    while not wlan.isconnected():
+    if not wlan.isconnected():
         log("Esperando WiFi antes de iniciar API...")
-        await asyncio.sleep(2)
+        while not wlan.isconnected():
+            await asyncio.sleep(2)
 
     log("API HTTP activa en puerto 80")
     if _auth_credentials:
         log("Autenticación HTTP ACTIVADA")
     else:
         log("⚠️ Autenticación HTTP DESACTIVADA")
-    
+
     server = await asyncio.start_server(
-        http_handler, 
-        "0.0.0.0", 
+        http_handler,
+        "0.0.0.0",
         80,
         backlog=HTTP_BACKLOG
     )
@@ -390,19 +405,31 @@ async def start_http_server():
 
 # ========= MANTENIMIENTO =========
 
+# ticks_ms() da la vuelta cada ~12,4 días: el uptime se acumula por tramos
+_uptime_total = 0
+_uptime_last = time.ticks_ms()
+
+def uptime_ms():
+    global _uptime_total, _uptime_last
+    now = time.ticks_ms()
+    _uptime_total += time.ticks_diff(now, _uptime_last)
+    _uptime_last = now
+    return _uptime_total
+
 async def maintenance_loop():
     """Loop de mantenimiento periódico"""
     gc_counter = 0
-    
+
     while True:
         feed_watchdog()
-        
+        uptime_ms()
+
         # Garbage collection menos frecuente
         gc_counter += 1
         if gc_counter >= (GC_INTERVAL // HEALTH_CHECK_INTERVAL):
             gc.collect()
             gc_counter = 0
-        
+
         await asyncio.sleep(HEALTH_CHECK_INTERVAL)
 
 # ========= MAIN =========
